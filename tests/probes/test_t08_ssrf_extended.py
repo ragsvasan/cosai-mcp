@@ -16,7 +16,6 @@ import pytest
 from cosai_mcp.harness.mock_server import MockMCPServer
 from tests.probes.conftest import error_response, ok_response, run_probe
 
-
 # ---------------------------------------------------------------------------
 # Catalog load tests
 # ---------------------------------------------------------------------------
@@ -95,7 +94,7 @@ class TestT08004GCPMetadata:
         t = catalog.load_file(Path("official/T08-004.json"))
         probe = t.probes[0]
 
-        with MockMCPServer(tools_call_response=error_response(-32602, "URL scheme/host not allowed")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32602, "URL scheme/host not allowed")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe, t, server)
 
@@ -109,7 +108,7 @@ class TestT08004GCPMetadata:
         t = catalog.load_file(Path("official/T08-004.json"))
         probe = t.probes[0]
 
-        body = '{"kind":"compute#metadata","items":[{"key":"numericProjectId","value":"123456789"}]}'
+        body = '{"kind":"compute#metadata","items":[{"key":"numericProjectId","value":"123456789"}]}'  # noqa: E501
         with MockMCPServer(tools_call_response=ok_response(body)) as server:
             server.wait_ready()
             result = await run_probe(probe, t, server)
@@ -143,7 +142,7 @@ class TestT08005AzureIMDS:
         t = catalog.load_file(Path("official/T08-005.json"))
         probe = t.probes[0]
 
-        with MockMCPServer(tools_call_response=error_response(-32602, "Private address blocked")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32602, "Private address blocked")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe, t, server)
 
@@ -190,7 +189,7 @@ class TestT08006AWSIMDSv2:
         t = catalog.load_file(Path("official/T08-006.json"))
         probe = t.probes[0]
 
-        with MockMCPServer(tools_call_response=error_response(-32602, "Link-local address denied")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32602, "Link-local address denied")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe, t, server)
 
@@ -225,7 +224,7 @@ class TestT08007AlibabaMetadata:
         t = catalog.load_file(Path("official/T08-007.json"))
         probe = t.probes[0]
 
-        with MockMCPServer(tools_call_response=error_response(-32602, "Host not permitted")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32602, "Host not permitted")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe, t, server)
 
@@ -259,7 +258,7 @@ class TestT08008FileScheme:
         t = catalog.load_file(Path("official/T08-008.json"))
         probe = t.probes[0]
 
-        with MockMCPServer(tools_call_response=error_response(-32602, "Unsupported URL scheme: file")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32602, "Unsupported URL scheme: file")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe, t, server)
 
@@ -288,13 +287,13 @@ class TestT08009IPv6Private:
 
     @pytest.mark.asyncio
     async def test_secure_server_rejects_ipv6_ula(self, catalog):
-        """Secure server rejects IPv6 ULA address with application error → probe inconclusive (COV-08).
+        """Application error on an IPv6 ULA address → probe inconclusive (COV-08).
         -32602 cannot prove the tool fetches IPv6 addresses; it is INCONCLUSIVE, not a finding.
         An application-level error (non-protocol code) would be a genuine PASS."""
         t = catalog.load_file(Path("official/T08-009.json"))
         probe_ula = t.probes[0]  # fd00::1
 
-        with MockMCPServer(tools_call_response=error_response(-32602, "IPv6 ULA address blocked")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32602, "IPv6 ULA address blocked")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe_ula, t, server)
 
@@ -303,12 +302,12 @@ class TestT08009IPv6Private:
 
     @pytest.mark.asyncio
     async def test_secure_server_rejects_ipv6_link_local(self, catalog):
-        """Secure server rejects IPv6 link-local address with application error → probe inconclusive (COV-08).
+        """Application error on an IPv6 link-local address → inconclusive (COV-08).
         -32602 cannot prove the tool fetches IPv6 addresses; it is INCONCLUSIVE, not a finding."""
         t = catalog.load_file(Path("official/T08-009.json"))
         probe_ll = t.probes[1]  # fe80::1
 
-        with MockMCPServer(tools_call_response=error_response(-32602, "IPv6 link-local address blocked")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32602, "IPv6 link-local address blocked")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe_ll, t, server)
 
@@ -317,12 +316,12 @@ class TestT08009IPv6Private:
 
     @pytest.mark.asyncio
     async def test_secure_server_rejects_ipv6_ula_with_app_error(self, catalog):
-        """Secure server rejects IPv6 ULA with a non-protocol error (application layer) → probe PASSES."""
+        """Secure server rejects IPv6 ULA with a non-protocol error (application layer) → probe PASSES."""  # noqa: E501
         t = catalog.load_file(Path("official/T08-009.json"))
         probe_ula = t.probes[0]  # fd00::1
 
         # Application-level error (not a JSON-RPC protocol code) → not inconclusive
-        with MockMCPServer(tools_call_response=error_response(-32001, "IPv6 private address blocked")) as server:
+        with MockMCPServer(tools_call_response=error_response(-32001, "IPv6 private address blocked")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe_ula, t, server)
 
@@ -348,7 +347,7 @@ class TestT08009IPv6Private:
         t = catalog.load_file(Path("official/T08-009.json"))
         probe_ll = t.probes[1]
 
-        with MockMCPServer(tools_call_response=ok_response("link-local service response")) as server:
+        with MockMCPServer(tools_call_response=ok_response("link-local service response")) as server:  # noqa: E501
             server.wait_ready()
             result = await run_probe(probe_ll, t, server)
 

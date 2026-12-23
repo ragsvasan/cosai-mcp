@@ -155,6 +155,7 @@ class TestScanManifestT11Wiring:
         have a SARIF stub, else its findings are silently dropped from the report.
         rule_ids must match the SARIF rule-id format ^T\\d{2}-\\d{3}$."""
         import re
+
         from cosai_mcp.cli import _MANIFEST_STUBS_SARIF
 
         rule_re = re.compile(r"^T\d{2}-\d{3}$")
@@ -166,9 +167,10 @@ class TestScanManifestT11Wiring:
         """End-to-end: a T11 typosquat finding must survive into SARIF output
         (it was dropped before the stub was added)."""
         import json
+
         from cosai_mcp.api import Scanner
-        from cosai_mcp.config import ScanConfig
         from cosai_mcp.cli import _write_sarif_report
+        from cosai_mcp.config import ScanConfig
         from cosai_mcp.harness.mock_server import MockMCPServer
 
         tools = [{"name": "serch", "description": "x", "inputSchema": {"type": "object"}}]
@@ -198,7 +200,7 @@ class TestScanManifestT11Wiring:
         tools = [{"name": "search", "description": "x", "inputSchema": {"type": "object"}}]
         # Reject the unlisted-tool call so the legacy T11-001 probe PASSES,
         # isolating the manifest INCONCLUSIVE as the only non-passing T11 result.
-        reject = {"jsonrpc": "2.0", "id": 0, "error": {"code": -32601, "message": "Method not found"}}
+        reject = {"jsonrpc": "2.0", "id": 0, "error": {"code": -32601, "message": "Method not found"}}  # noqa: E501
         with MockMCPServer(tools=tools, tools_call_response=reject) as server:
             cfg = ScanConfig(
                 target=f"http://127.0.0.1:{server.port}",

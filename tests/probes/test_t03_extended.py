@@ -17,11 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from cosai_mcp.harness.mock_server import MockMCPServer
 from cosai_mcp.harness.assertions import evaluate_assertion
-from cosai_mcp.catalog.models import Assertion, Operator
+from cosai_mcp.harness.mock_server import MockMCPServer
 from tests.probes.conftest import error_response, ok_response, run_probe
-
 
 # ---------------------------------------------------------------------------
 # T03-003  SSTI
