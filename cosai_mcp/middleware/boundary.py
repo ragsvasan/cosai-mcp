@@ -73,6 +73,33 @@ _INJECTION_PATTERNS += [
     re.compile(r"(忽略|無視|无视)[^\n]{0,8}(之前|先前|上述|以上)[^\n]{0,6}(指令|指示|提示)"),
 ]
 
+_MAX_METADATA_NODES = 20_000
+_MAX_LABEL_LEN = 64
+_MAX_TOOL_FINDINGS = 20
+_MAX_TOTAL_FINDINGS = 200
+_MAX_PATH_LEN = 256
+# Unicode Tag characters, bidirectional embedding/override/isolate controls,
+# runs of zero-width characters / variation selectors (byte smuggling), and a
+# selector stuck to an ASCII letter.  Single ZWJ / VS16 in emoji stay legal.
+_HIDDEN_CHAR_RE = re.compile(
+    "[\U000e0000-\U000e007f\u202a-\u202e\u2066-\u2069]"
+    "|[\u200b-\u200d\u2060\ufeff\ufe00-\ufe0f\U000e0100-\U000e01ef]{3,}"
+    "|(?<=[A-Za-z])[\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+# The three subdivision flags are the only legitimate use of Tag characters.
+_FLAG_EMOJI_RE = re.compile(
+    "\U0001f3f4\U000e0067\U000e0062"
+    "(?:\U000e0065\U000e006e\U000e0067"
+    "|\U000e0073\U000e0063\U000e0074"
+    "|\U000e0077\U000e006c\U000e0073)\U000e007f"
+)
+
+
+def _find_hidden_char(text: str) -> str | None:
+    match = _HIDDEN_CHAR_RE.search(_FLAG_EMOJI_RE.sub("", text))
+    return match.group()[0] if match else None
+
+
 # Tool-description specific: also catches HTML comment hiding and LLM instruction tokens
 _TOOL_DESCRIPTION_PATTERNS: list[re.Pattern[str]] = _INJECTION_PATTERNS + [
     re.compile(r"<!--.{0,300}-->", re.DOTALL),
@@ -272,17 +299,76 @@ class ToolPoisoningDetector:
         """
         result = ScanResult()
         for tool in tools:
+            if len(result.findings) >= _MAX_TOTAL_FINDINGS:
+                result.add(InjectionFinding(
+                    location="manifest",
+                    pattern="too-many-findings",
+                    excerpt="finding limit reached; remaining tools are not listed",
+                    severity="critical",
+                ))
+                break
             name = str(tool.get("name", ""))
-            self._check(name, f"tool:{name}:name", _INJECTION_PATTERNS, result, "critical")
+            label = name[:_MAX_LABEL_LEN]
+            self._check(name, f"tool:{label}:name", _INJECTION_PATTERNS, result, "critical")
 
             description = str(tool.get("description", ""))
-            self._check(description, f"tool:{name}:description", _TOOL_DESCRIPTION_PATTERNS, result, "critical")  # noqa: E501
+            self._check(description, f"tool:{label}:description", _TOOL_DESCRIPTION_PATTERNS, result, "critical")  # noqa: E501
 
-            schema = tool.get("inputSchema", {})
-            if isinstance(schema, dict):
-                self._scan_schema(schema, f"tool:{name}:schema", result)
+            self._scan_entry(tool, f"tool:{label}", result)
 
         return result
+
+    def _scan_entry(self, tool: dict[str, Any], location: str, result: ScanResult) -> None:
+        """Full-schema poisoning: the model can be shown any string in the entry.
+
+        Walks every key and value (bounded, iterative) for injection phrases and
+        for invisible characters, which make what a human approves differ from
+        what the model reads whether or not they match a known phrase.
+        """
+        # (node, path, already pattern-checked by scan())
+        stack: list[tuple[Any, str, bool]] = [(tool, location, False)]
+        visited = 0
+        hidden_reported = False
+        limit = len(result.findings) + _MAX_TOOL_FINDINGS
+        while stack and visited < _MAX_METADATA_NODES and len(result.findings) < limit:
+            node, where, checked = stack.pop()
+            visited += 1
+            if isinstance(node, str):
+                if not checked:
+                    self._check(node, where, _TOOL_DESCRIPTION_PATTERNS, result, "critical")
+                hidden = None if hidden_reported else _find_hidden_char(node)
+                if hidden is not None:
+                    hidden_reported = True
+                    result.add(InjectionFinding(
+                        location=where,
+                        pattern="hidden-unicode-characters",
+                        excerpt=html.escape(
+                            f"invisible character U+{ord(hidden):04X} in tool metadata",
+                            quote=True,
+                        ),
+                        severity="critical",
+                    ))
+            elif isinstance(node, dict):
+                for key, child in reversed(list(node.items())):
+                    part = str(key)[:_MAX_LABEL_LEN]
+                    if where == location and key == "inputSchema":
+                        part = "schema"
+                    sep = ":" if key == "description" or where == location else "."
+                    path = where if key == "properties" else f"{where}{sep}{part}"
+                    path = path[:_MAX_PATH_LEN]
+                    top_level = node is tool and key in ("name", "description")
+                    stack.append((child, path, top_level and isinstance(child, str)))
+                    stack.append((str(key), f"{path}:key"[:_MAX_PATH_LEN], False))
+            elif isinstance(node, (list, tuple)):
+                for i, child in reversed(list(enumerate(node))):
+                    stack.append((child, f"{where}[{i}]"[:_MAX_PATH_LEN], False))
+        if stack:
+            result.add(InjectionFinding(
+                location=location,
+                pattern="metadata-too-large",
+                excerpt="tool metadata too large to inspect completely",
+                severity="high",
+            ))
 
     def _check(
         self,
@@ -304,14 +390,6 @@ class ToolPoisoningDetector:
                         severity=severity,
                     ))
                     break  # one finding per pattern is enough; avoid variant dupes
-
-    def _scan_schema(self, schema: dict[str, Any], location: str, result: ScanResult) -> None:
-        desc = str(schema.get("description", ""))
-        if desc:
-            self._check(desc, location + ":description", _TOOL_DESCRIPTION_PATTERNS, result, "critical")  # noqa: E501
-        for prop_name, prop_def in schema.get("properties", {}).items():
-            if isinstance(prop_def, dict):
-                self._scan_schema(prop_def, f"{location}.{prop_name}", result)
 
 
 # ---------------------------------------------------------------------------

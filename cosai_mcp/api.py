@@ -773,16 +773,22 @@ def _run_scan(
         # ("ping", ()) on failure so the scan proceeds identically to pre-P10.
         real_tool_name, discovered_tools = _run_discovery(target_url, config)
         discovered_for_assurance = tuple(discovered_tools or ())
+        # Passive scans read every advertised tool, not just the probe-safe ones.
+        scan_tools = tuple(getattr(discovered_tools, "scan_tools", discovered_tools) or ())
+        manifest_gaps = getattr(discovered_tools, "gaps", ())
+        probe_results.extend(_manifest_gap_results(
+            manifest_gaps, getattr(discovered_tools, "failure", None), effective_categories,
+        ))
 
         # T4: passive manifest scan — no probe sent, uses already-fetched manifest.
         # Runs whenever T4 is in scope (no category filter, or T4 explicitly requested).
         if effective_categories is None or "T4" in effective_categories:
-            probe_results.extend(_scan_manifest_t4(tuple(discovered_tools) if discovered_tools else ()))  # noqa: E501
+            probe_results.extend(_scan_manifest_t4(scan_tools))  # noqa: E501
 
         # T9: passive Totem manifest scan — flags destructive tools missing two-stage commit.
         # Runs whenever T9 is in scope (no category filter, or T9 explicitly requested).
         if effective_categories is None or "T9" in effective_categories:
-            probe_results.extend(_scan_manifest_t9(tuple(discovered_tools) if discovered_tools else ()))  # noqa: E501
+            probe_results.extend(_scan_manifest_t9(scan_tools))  # noqa: E501
 
         # T5: passive manifest secret/PII scan — credentials or PII embedded in
         # tool names/descriptions are a data-protection leak (and a poisoning
@@ -790,7 +796,7 @@ def _run_scan(
         if effective_categories is None or "T5" in effective_categories:
             probe_results.extend(
                 _scan_manifest_t5(
-                    tuple(discovered_tools) if discovered_tools else (),
+                    scan_tools,
                     pii_strict=config.pii_strict,
                 )
             )
@@ -800,7 +806,7 @@ def _run_scan(
         # (typosquat / shadowing).  Replaces the old T06-001/002 black-box probes
         # that only asserted tools/list succeeds (audit COV-02).
         if effective_categories is None or "T6" in effective_categories:
-            probe_results.extend(_scan_manifest_t6(tuple(discovered_tools) if discovered_tools else ()))  # noqa: E501
+            probe_results.extend(_scan_manifest_t6(scan_tools))  # noqa: E501
 
         # T1: RFC 9728 Protected Resource Metadata discovery (CoSAI v2.0 SD-04):
         # same-origin GETs only, through the pinned transport (dec_451b2d49f9).
@@ -808,11 +814,16 @@ def _run_scan(
             from cosai_mcp.wellknown import scan_protected_resource_metadata
             probe_results.extend(scan_protected_resource_metadata(target_url, config))
 
+        # T10: batch execution (removed in 2025-06-18) bypasses per-request limits.
+        if effective_categories is None or "T10" in effective_categories:
+            from cosai_mcp.batch_check import scan_batch_support
+            probe_results.extend(scan_batch_support(target_url, config))
+
         # T3: passive tool-schema hygiene (external $ref, invalid x-mcp-header,
         # validator-DoS schema size) — MCP 2026-07-28 JSON Schema 2020-12 surface.
         if effective_categories is None or "T3" in effective_categories:
             probe_results.extend(
-                _scan_manifest_t3_schema(tuple(discovered_tools) if discovered_tools else ())
+                _scan_manifest_t3_schema(scan_tools)
             )
 
         # T11: passive supply-chain scan — discovered tools vs the operator
@@ -821,10 +832,17 @@ def _run_scan(
         if effective_categories is None or "T11" in effective_categories:
             probe_results.extend(
                 _scan_manifest_t11(
-                    tuple(discovered_tools) if discovered_tools else (),
+                    scan_tools,
                     config.tool_allowlist,
                 )
             )
+
+        # A partial manifest cannot support an "all tools are clean" statement.
+        if manifest_gaps:
+            probe_results = [
+                r for r in probe_results
+                if not (r.probe_id.endswith("-clean") and r.passed)
+            ]
 
         # Profile: remap discovered tool name through tool_name_map if present.
         # This ensures probes use the real server tool name instead of the
@@ -990,7 +1008,11 @@ def _run_scan(
         no_tools = False
         if not discovered_for_assurance:
             from cosai_mcp.discovery import discover_tools_checked
-            no_tools = discover_tools_checked(target_url, config) == ()
+            confirmed = discover_tools_checked(target_url, config)
+            # A tool with a probe-unsafe name (e.g. "fs.read") is still a tool.
+            no_tools = confirmed == () and not (
+                getattr(confirmed, "gaps", ()) or getattr(confirmed, "scan_tools", ())
+            )
         modern_only_ids = frozenset(
             t.id for t in threats
             if t.probes and all(p.requires_protocol_era == "modern" for p in t.probes)
@@ -1038,6 +1060,36 @@ def _run_scan(
     )
 
 
+_MANIFEST_CATEGORIES = frozenset({"T3", "T4", "T5", "T6", "T9", "T11"})
+
+
+def _manifest_gap_results(
+    gaps: tuple[str, ...], failure: str | None, categories: frozenset[str] | None,
+) -> list[ProbeResult]:
+    """Fail closed on manifest content nobody inspected.
+
+    A manifest that could not be read at all is a scan error (exit 2).  Content
+    cut off by a limit is a finding, so padding cannot buy a CLEAN verdict.
+    """
+    from cosai_mcp.harness.result import make_probe_result
+
+    if categories is not None and not categories & _MANIFEST_CATEGORIES:
+        return []
+    results: list[ProbeResult] = []
+    if failure:
+        results.append(make_probe_result(
+            probe_id="T04-manifest-unreadable", threat_id="T04", passed=False,
+            assertions=(), error=failure,
+        ))
+    if gaps:
+        detail = "; ".join(gaps[:10]) + (f" (+{len(gaps) - 10} more)" if len(gaps) > 10 else "")
+        results.append(make_probe_result(
+            probe_id="T04-manifest-uninspected", threat_id="T04", passed=False, assertions=(),
+            response={"_body": f"Part of the tool manifest could not be inspected: {detail}"},
+        ))
+    return results
+
+
 def _scan_manifest_t4(
     discovered_tools: tuple,
 ) -> list[ProbeResult]:
@@ -1066,7 +1118,10 @@ def _scan_manifest_t4(
             schema = _json.loads(_json.dumps(dict(t.input_schema)))
         except (TypeError, ValueError):
             schema = {}
-        tool_dicts.append({"name": t.name, "description": t.description, "inputSchema": schema})
+        entry = _to_plain(t.raw) if t.raw else {
+            "name": t.name, "description": t.description, "inputSchema": schema,
+        }
+        tool_dicts.append(entry)
 
     scan = ToolPoisoningDetector().scan(tool_dicts)
     results: list[ProbeResult] = []
@@ -1106,6 +1161,7 @@ def _scan_manifest_t9(
     human confirmation step.
     """
     from cosai_mcp.harness.result import ProbeResult as _ProbeResult
+    from cosai_mcp.harness.result import _html_escape
 
     if not discovered_tools:
         return []
@@ -1162,7 +1218,7 @@ def _scan_manifest_t9(
                 threat_id="T09",
                 passed=False,
                 status_code=None,
-                response_body=excerpt,
+                response_body=_html_escape(excerpt),
                 error=None,
                 assertions=(),
                 duration_seconds=0.0,
@@ -1317,7 +1373,10 @@ def _scan_manifest_t11(
         name = tool.name
         if name in allowset:
             continue
-        near = sorted(e for e in allowset if levenshtein(name, e) == 1)
+        near = sorted(
+            e for e in allowset
+            if abs(len(e) - len(name)) <= 1 and levenshtein(name, e) == 1
+        )
         if near:
             results.append(_finding(
                 f"Discovered tool {name!r} is within one edit of approved tool(s) "
@@ -1342,6 +1401,62 @@ def _scan_manifest_t11(
     return results
 
 
+_MAX_T6_PAIR_FINDINGS = 100
+
+
+def _is_plural_variant(a: str, b: str) -> bool:
+    lo, hi = sorted((a.lower(), b.lower()), key=len)
+    return hi == lo + "s"
+
+
+def _distance_within_one(a: str, b: str) -> int | None:
+    """0 or 1 when *a* and *b* are that many edits apart, else None. O(n log n)."""
+    if a == b:
+        return 0
+    if len(a) > len(b):
+        a, b = b, a
+    if len(b) - len(a) > 1:
+        return None
+    low, high = 0, len(a)
+    while low < high:  # longest common prefix
+        mid = (low + high + 1) // 2
+        if a[:mid] == b[:mid]:
+            low = mid
+        else:
+            high = mid - 1
+    rest = a[low + 1:] if len(a) == len(b) else a[low:]
+    return 1 if rest == b[low + 1:] else None
+
+
+def _near_pairs(names: list[str], folded: dict[str, str]) -> list[tuple[str, str, int]]:
+    """Non-plural pairs within one edit, found through shared deletion signatures.
+
+    Avoids all-pairs edit distance, which a hostile manifest of thousands of
+    long names would turn into hours.  Returns at most one more pair than the
+    reporting cap, so the caller can tell that some were left out.
+    """
+    buckets: dict[int, list[int]] = {}
+    pairs: list[tuple[str, str, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for i, name in enumerate(names):
+        form = folded[name]
+        signatures = {form, *(form[:k] + form[k + 1:] for k in range(len(form)))}
+        for signature in signatures:
+            bucket = buckets.setdefault(hash(signature), [])
+            for j in bucket:
+                if (j, i) in seen:
+                    continue
+                seen.add((j, i))
+                distance = _distance_within_one(folded[names[j]], form)
+                if distance is None or _is_plural_variant(names[j], name):
+                    continue
+                pairs.append((names[j], name, distance))
+                if len(pairs) > _MAX_T6_PAIR_FINDINGS:
+                    return pairs
+            bucket.append(i)
+    return sorted(pairs)
+
+
 def _scan_manifest_t6(discovered_tools: tuple) -> list[ProbeResult]:
     """Passive T6 integrity scan over the discovered tools/list manifest.
 
@@ -1359,6 +1474,7 @@ def _scan_manifest_t6(discovered_tools: tuple) -> list[ProbeResult]:
     PASS (the scan ran and found no integrity issue) rather than NOT_TESTED.
     """
     from cosai_mcp.harness.result import ProbeResult as _ProbeResult
+    from cosai_mcp.harness.result import _html_escape
     from cosai_mcp.middleware.integrity import fold_homoglyphs, levenshtein
 
     if not discovered_tools:
@@ -1376,7 +1492,7 @@ def _scan_manifest_t6(discovered_tools: tuple) -> list[ProbeResult]:
             threat_id="T06",
             passed=False,
             status_code=None,
-            response_body=excerpt,
+            response_body=_html_escape(excerpt),
             error=None,
             assertions=(),
             duration_seconds=0.0,
@@ -1403,6 +1519,8 @@ def _scan_manifest_t6(discovered_tools: tuple) -> list[ProbeResult]:
     for name in sorted(set(names)):
         lname = _folded[name]
         for method in _RESERVED_MCP_METHODS:
+            if abs(len(lname) - len(method)) > 1:
+                continue
             d = levenshtein(lname, method)
             if d <= 1:
                 finding_idx += 1
@@ -1420,34 +1538,28 @@ def _scan_manifest_t6(discovered_tools: tuple) -> list[ProbeResult]:
     #    dominant false positive — a trailing-'s' difference between two names is
     #    almost always an intentional singular/plural enumeration variant, not a
     #    typosquat.
-    def _is_plural_variant(a: str, b: str) -> bool:
-        lo, hi = sorted((a.lower(), b.lower()), key=len)
-        return hi == lo + "s"
-
     unique = sorted(set(names))
-    for i in range(len(unique)):
-        for j in range(i + 1, len(unique)):
-            # Compare homoglyph-folded forms: distance 0 means the two distinct
-            # raw names are identical once look-alike characters are folded (a
-            # homoglyph clone — the strongest squat signal); distance 1 is a
-            # classic single-edit typosquat.
-            d = levenshtein(_folded[unique[i]], _folded[unique[j]])
-            if d <= 1 and not _is_plural_variant(unique[i], unique[j]):
-                finding_idx += 1
-                if d == 0:
-                    detail = (
-                        f"Tool names '{unique[i]}' and '{unique[j]}' are identical "
-                        f"after folding look-alike (homoglyph) characters. One "
-                        f"impersonates the other (T6 homoglyph squat)."
-                    )
-                else:
-                    detail = (
-                        f"Tool names '{unique[i]}' and '{unique[j]}' differ by a "
-                        f"single edit (Levenshtein 1). One may be a typosquat or "
-                        f"shadow of the other (T6). Verify both are intentional and "
-                        f"distinct."
-                    )
-                results.append(_finding(finding_idx, detail))
+    pairs = _near_pairs(unique, _folded)
+    for a, b, d in pairs[:_MAX_T6_PAIR_FINDINGS]:
+        finding_idx += 1
+        if d == 0:
+            detail = (
+                f"Tool names '{a}' and '{b}' are identical after folding look-alike "
+                f"(homoglyph) characters. One impersonates the other (T6 homoglyph squat)."
+            )
+        else:
+            detail = (
+                f"Tool names '{a}' and '{b}' differ by a single edit (Levenshtein 1). "
+                f"One may be a typosquat or shadow of the other (T6). Verify both are "
+                f"intentional and distinct."
+            )
+        results.append(_finding(finding_idx, detail))
+    if len(pairs) > _MAX_T6_PAIR_FINDINGS:
+        results.append(_finding(
+            finding_idx + 1,
+            f"More than {_MAX_T6_PAIR_FINDINGS} near-duplicate name pairs; the rest "
+            f"are not listed (T6).",
+        ))
 
     if not results:
         # Manifest scanned, no integrity issue — emit a clean PASS marker so the
@@ -1489,10 +1601,17 @@ def _scan_manifest_t3_schema(discovered_tools: tuple) -> list[ProbeResult]:
     for idx, tool in enumerate(discovered_tools, start=1):
         schema = _to_plain(tool.input_schema)
         violations = tool_schema_violations(schema)
+        # outputSchema is validated by clients too (GHSA-rwrf-2pqf-9j8j: a
+        # server-chosen $ref was fetched); x-mcp-header rules are input-only.
+        violations += [
+            f"outputSchema: {v}"
+            for v in tool_schema_violations(_to_plain(tool.output_schema))
+            if not v.startswith("invalid x-mcp-header")
+        ]
         if not violations:
             continue
         detail = (
-            f"Tool '{tool.name}' inputSchema: " + "; ".join(violations[:10])
+            f"Tool '{tool.name}' schema: " + "; ".join(violations[:10])
             + (f" (+{len(violations) - 10} more)" if len(violations) > 10 else "")
         )
         results.append(_ProbeResult(

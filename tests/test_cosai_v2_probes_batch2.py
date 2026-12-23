@@ -16,6 +16,7 @@ import pytest
 from cosai_mcp import Scanner
 from cosai_mcp.assurance import EvidenceItem, Verdict, evaluate_assurance
 from cosai_mcp.config import ScanConfig
+from cosai_mcp.discovery import DiscoveredTools
 from cosai_mcp.harness.mock_server import MockMCPServer
 from cosai_mcp.harness.result import ProbeResult
 from cosai_mcp.stateful.harness import _apply_method_overrides
@@ -246,6 +247,8 @@ def test_regression_t01_007_forced_modern_unauth_discover_400_still_probes() -> 
 @pytest.mark.parametrize(("checked", "expected"), [
     (None, Verdict.UNVERIFIED),   # discovery FAILED → T05-003 stays promoted
     ((), Verdict.ATTESTED),       # server really exposes no tools → not promoted
+    # tools exist but none has a probe-safe name ("fs.read") → still promoted
+    (DiscoveredTools([], [object()], []), Verdict.UNVERIFIED),  # type: ignore[list-item]
 ])
 def test_regression_assurance_discovery_failure_keeps_tools_call_promotion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checked: Any, expected: Verdict,

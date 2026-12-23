@@ -356,9 +356,10 @@ def tool_schema_violations(input_schema: Any) -> list[str]:
             return
         if not isinstance(node, dict):
             return
-        ref = node.get("$ref")
-        if isinstance(ref, str) and not ref.startswith("#"):
-            violations.append(f"external $ref at {path or '/'}: {ref[:120]}")
+        for ref_key in ("$ref", "$dynamicRef"):
+            ref = node.get(ref_key)
+            if isinstance(ref, str) and not ref.startswith("#"):
+                violations.append(f"external {ref_key} at {path or '/'}: {ref[:120]}")
         ann = node.get("x-mcp-header")
         if ann is not None:
             typ = node.get("type")

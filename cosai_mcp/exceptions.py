@@ -68,3 +68,7 @@ class TargetUnreachableError(CosaiMCPError):
 
 class ScannerInternalError(CosaiMCPError):
     """Raised when the scanner itself errors (not a target finding)."""
+
+
+class ResponseTooLargeError(CosaiMCPError, ValueError):
+    """A target's response exceeded the scanner's size limits."""

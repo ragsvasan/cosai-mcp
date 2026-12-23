@@ -257,6 +257,9 @@ def _capture_session(
             raise RuntimeError(f"{prefix}: {exc}") from exc
         finally:
             await session.close()
+        if session.manifest_truncated:
+            # A partial snapshot would make missing tools look removed (or unchanged).
+            raise RuntimeError(f"manifest capture incomplete: {session.manifest_truncated}")
         manifest = info.tool_manifest if isinstance(info.tool_manifest, list) else []
         tools = [t for t in manifest if isinstance(t, dict)]
         server_info = info.server_info if isinstance(info.server_info, dict) else {}
