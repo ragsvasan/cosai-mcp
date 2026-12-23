@@ -47,6 +47,33 @@ class ParameterValidationError(Exception):
         self.findings: tuple[ValidationFinding, ...] = tuple(findings)
 
 
+# A small request body can still hold millions of elements, or nest deeply
+# enough to overflow the recursive walkers (GHSA-46jr-4wx8-v453 class).
+_MAX_ARGUMENT_NODES = 20_000
+_MAX_ARGUMENT_DEPTH = 64
+
+
+def _arguments_too_complex(value: Any) -> str | None:
+    """Iterative pre-check; returns the limit that was broken, or None."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    count = 1
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children: Any = node.values()
+        elif isinstance(node, (list, tuple)):
+            children = node
+        else:
+            continue
+        if depth >= _MAX_ARGUMENT_DEPTH:
+            return "nesting_too_deep"
+        count += len(children)
+        if count > _MAX_ARGUMENT_NODES:
+            return "too_many_elements"
+        stack.extend((child, depth + 1) for child in children)
+    return None
+
+
 class InjectionGuard:
     """Recursively scan parameter values for injection patterns.
 
@@ -120,6 +147,13 @@ class ParameterValidator:
         Raises ``ParameterValidationError`` if any check fails.
         """
         findings: list[ValidationFinding] = []
+
+        # Size limits come first: everything below walks the whole structure.
+        limit = _arguments_too_complex(arguments)
+        if limit is not None:
+            raise ParameterValidationError(tool_name, [ValidationFinding(
+                parameter="arguments", issue=limit, excerpt="",
+            )])
 
         # Injection scan runs first so injection findings are captured even when
         # the tool has no registered schema (audit signal preserved before early raise).

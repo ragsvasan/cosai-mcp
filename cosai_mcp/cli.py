@@ -1984,6 +1984,19 @@ def _make_manifest_stubs() -> tuple[dict, dict]:
             "owasp_ref": "MCP03:2025; MCP06:2025",
             "cwe": ("CWE-74",),
         },
+        "T10": {
+            # Distinct rule id: T10-001..005 are catalog rules.
+            "rule_id": "T10-100",
+            "name": "T10 Resource Management — JSON-RPC Batch Execution",
+            "severity": Severity.HIGH,
+            "remediation": (
+                "Reject JSON-RPC array bodies (batching was removed in MCP 2025-06-18) "
+                "and cap request body size, so one request cannot fan out past "
+                "per-request rate limits. Ref: CoSAI T10, CWE-770."
+            ),
+            "owasp_ref": "",
+            "cwe": ("CWE-770",),
+        },
         "T11": {
             "rule_id": "T11-001",
             "name": "T11 Supply Chain — Unexpected/Typosquatted Tool",

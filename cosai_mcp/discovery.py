@@ -24,7 +24,7 @@ import asyncio
 import json
 import re
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cosai_mcp.config import ScanConfig
 
@@ -44,6 +44,12 @@ _MAX_DESCRIPTION_LEN: int = 4096
 
 # Cap on number of tools returned by tools/list — prevents iteration DoS
 _MAX_TOOLS_PER_MANIFEST: int = 256
+
+# Passive scans see far more than the probe-safe view above: anything cut here
+# is reported as uninspected, never dropped silently.
+_MAX_SCAN_ENTRY_BYTES: int = 1024 * 1024
+_MAX_SCAN_NAME_LEN: int = 256
+_MAX_SCAN_DESCRIPTION_LEN: int = 65_536
 
 # ---------------------------------------------------------------------------
 # Tool name validation
@@ -102,6 +108,109 @@ class DiscoveredTool:
     numeric_params: tuple[str, ...]
     boolean_params: tuple[str, ...]
     required_params: frozenset[str]
+    output_schema: types.MappingProxyType = field(
+        default_factory=lambda: types.MappingProxyType({})
+    )
+    #: The whole tools/list entry, for passive metadata scans only.
+    raw: types.MappingProxyType = field(default_factory=lambda: types.MappingProxyType({}))
+
+
+class DiscoveredTools(tuple):
+    """The probe-safe tools (tuple items) plus the passive-scan view.
+
+    ``scan_tools`` holds every tool the server advertised, including ones whose
+    names are unsafe to probe with.  ``gaps`` describes manifest content that
+    could not be inspected.
+    """
+
+    scan_tools: tuple[DiscoveredTool, ...]
+    gaps: tuple[str, ...]
+    #: Set when the manifest could not be read at all (never the same as empty).
+    failure: str | None
+
+    def __new__(
+        cls,
+        safe: list[DiscoveredTool],
+        scan_tools: list[DiscoveredTool],
+        gaps: list[str],
+        failure: str | None = None,
+    ) -> DiscoveredTools:
+        self = super().__new__(cls, safe)
+        self.scan_tools = tuple(scan_tools)
+        self.gaps = tuple(gaps)
+        self.failure = failure
+        return self
+
+
+_MAX_SCAN_DEPTH: int = 64
+_MAX_SCAN_NODES: int = 20_000
+
+
+def _too_complex(value: object) -> bool:
+    """Iterative: the recursive walkers downstream must never see more."""
+    stack: list[tuple[object, int]] = [(value, 0)]
+    count = 1
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children: list[object] = list(node.values())
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        count += len(children)
+        if depth >= _MAX_SCAN_DEPTH or count > _MAX_SCAN_NODES:
+            return True
+        stack.extend((child, depth + 1) for child in children)
+    return False
+
+
+def _wrong_types(entry: dict) -> bool:
+    expected = {"name": str, "description": str, "inputSchema": dict, "outputSchema": dict}
+    return any(
+        entry.get(key) is not None and not isinstance(entry[key], kind)
+        for key, kind in expected.items()
+    )
+
+
+def _to_scannable(entry: object, index: int) -> tuple[DiscoveredTool | None, str | None]:
+    """Return ``(tool for passive scanning, gap description)``."""
+    if not isinstance(entry, dict):
+        return None, f"tools/list entry #{index} is not an object"
+    gap: str | None = None
+    if _too_complex(entry):
+        gap = f"tools/list entry #{index} is too large or too deeply nested to inspect"
+        entry = {key: str(entry.get(key) or "")[:_MAX_SCAN_DESCRIPTION_LEN]
+                 for key in ("name", "description")}
+    name = str(entry.get("name", ""))
+    description = str(entry.get("description") or "")
+    if gap is None:
+        if len(json.dumps(entry)) > _MAX_SCAN_ENTRY_BYTES:
+            gap = f"tools/list entry #{index} is too large to inspect"
+            entry = {}
+        elif len(description) > _MAX_SCAN_DESCRIPTION_LEN or len(name) > _MAX_SCAN_NAME_LEN:
+            gap = f"tools/list entry #{index} has an oversized name or description"
+        elif _wrong_types(entry):
+            gap = f"tools/list entry #{index} has a field of the wrong JSON type"
+    schema = entry.get("inputSchema")
+    schema = schema if isinstance(schema, dict) else {}
+    output = entry.get("outputSchema")
+    output = output if isinstance(output, dict) else {}
+    try:
+        string_p, numeric_p, boolean_p, required_p = _parse_input_schema(schema)
+    except TypeError:
+        string_p, numeric_p, boolean_p, required_p = (), (), (), frozenset()
+    return DiscoveredTool(
+        name=name[:_MAX_SCAN_NAME_LEN],
+        description=description[:_MAX_SCAN_DESCRIPTION_LEN],
+        input_schema=types.MappingProxyType(schema),
+        string_params=string_p,
+        numeric_params=numeric_p,
+        boolean_params=boolean_p,
+        required_params=required_p,
+        output_schema=types.MappingProxyType(output),
+        raw=types.MappingProxyType(entry),
+    ), gap
 
 
 # ---------------------------------------------------------------------------
@@ -223,8 +332,13 @@ async def _discover_tools_async(
     """
     try:
         return await _discover_tools_async_raw(target_url, config)
-    except Exception:
-        return ()
+    except Exception as exc:  # noqa: BLE001
+        return _unreadable(exc)
+
+
+def _unreadable(exc: BaseException) -> DiscoveredTools:
+    return DiscoveredTools([], [], [], failure=f"tools/list could not be read "
+                                              f"({type(exc).__name__})")
 
 
 async def _discover_tools_async_raw(
@@ -243,16 +357,23 @@ async def _discover_tools_async_raw(
         info = await session.start()
         tool_list = info.tool_manifest or []
 
-        # Cap manifest size (Opus F1 / F3 — prevents iteration DoS in parent)
-        if len(tool_list) > _MAX_TOOLS_PER_MANIFEST:
-            tool_list = tool_list[:_MAX_TOOLS_PER_MANIFEST]
-
         discovered: list[DiscoveredTool] = []
-        for entry in tool_list:
-            dt = _tool_dict_to_discovered(entry)
-            if dt is not None:
-                discovered.append(dt)
-        return tuple(discovered)
+        scan_tools: list[DiscoveredTool] = []
+        gaps: list[str] = []
+        if session.manifest_truncated:
+            gaps.append(f"tools/list was cut off: {session.manifest_truncated}")
+        for index, entry in enumerate(tool_list, start=1):
+            scannable, gap = _to_scannable(entry, index)
+            if scannable is not None:
+                scan_tools.append(scannable)
+            if gap:
+                gaps.append(gap)
+            # Cap the probe-safe view (Opus F1 / F3 — prevents iteration DoS)
+            if index <= _MAX_TOOLS_PER_MANIFEST:
+                dt = _tool_dict_to_discovered(entry)
+                if dt is not None:
+                    discovered.append(dt)
+        return DiscoveredTools(discovered, scan_tools, gaps)
     finally:
         try:
             await transport.close()
@@ -288,8 +409,8 @@ def discover_tools(target_url: str, config: ScanConfig) -> tuple[DiscoveredTool,
             _discover_tools_async(target_url, config),
             timeout=config.probe_timeout_seconds * 4,
         ))
-    except Exception:
-        return ()
+    except Exception as exc:  # noqa: BLE001
+        return _unreadable(exc)
 
 
 # ---------------------------------------------------------------------------

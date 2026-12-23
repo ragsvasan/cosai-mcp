@@ -1,7 +1,7 @@
 # cosai-mcp — Coverage Status
 
 **Date:** 2026-07-02
-**Build:** 2179/2179 tests passing
+**Build:** 2222/2222 tests passing
 **Catalog:** 27 signed threat definitions + 4 adversarial (Ed25519, signatures now enforced)
 **Status:** All phases P0–P13 complete. Codex P1/P2 findings resolved. ENT-P0-1/P0-3/P0-4 (catalog-hash pin, signed compliance mapping, fleet scanning) shipped — see [docs/ENTERPRISE_REQUIREMENTS_2026-07-01.md](ENTERPRISE_REQUIREMENTS_2026-07-01.md).
 
@@ -39,7 +39,7 @@ Full T4/T9/T12 coverage still requires middleware instrumentation inside the tar
 | T7 | Session Security Failures | Stateful harness + black-box prober | T07-001–007, T7-SC-001–002 | **Done** — session fixation, token-in-URL, cross-session replay, explicit revocation (T7-SC-002); MCP 2026-07-28: header/body mismatch (T07-004), protocol-version floor (T07-005), legacy-handshake downgrade path (T07-006), task-handle enumeration (T07-007) |
 | T8 | Network Binding Failures | Black-box prober | T08-001–003 | **Done** — SSRF (RFC1918/link-local/loopback/file://), protocol version, 0.0.0.0 binding detection |
 | T9 | Trust Boundary Failures | Middleware + passive manifest scan | — | **Done** — passive Totem manifest scan (destructive tools missing two-stage commit); full coverage via LLMOutputSanitizer + TrustBoundaryChecker (deploy middleware in target) |
-| T10 | Resource Management | Black-box prober | T10-001–003 | **Done** — oversized input, rate limiting (429), recursive payload / DoW, heartbeat |
+| T10 | Resource Management | Black-box prober | T10-001–003 | **Done** — oversized input, rate limiting (429), recursive payload / DoW, heartbeat, JSON-RPC batch execution |
 | T11 | Supply Chain/Lifecycle | Black-box prober | T11-001, T11-002 | **Done** — tool allowlist enforcement, typosquatting (Levenshtein ≤ 1), signature verification; deprecated protocol Logging advertised (T11-002, MCP 2026-07-28) |
 | T12 | Insufficient Logging | Middleware only | — | **Middleware-only** — hash-chained DAG audit log via `cosai audit verify`. Audit logging is structurally unobservable from a black-box prober (the trail is internal to the server, never exposed over JSON-RPC). The former black-box `T12-002` probe tests destructive-tool *description* transparency (UX), not logging — it is honestly named `tests/probes/test_t12_description_transparency.py`; `tests/probes/test_t12_logging.py` is now a placeholder documenting that no black-box T12 logging probe is possible. The signed `T12-002` file was relocated out of the production catalog to `tests/fixtures/`; audit COV-05. |
 
@@ -63,7 +63,7 @@ Requires `--adversarial --i-own-this-target`. Blocked against RFC1918 and loopba
 ## Middleware Implementations
 
 **T4 — `cosai_mcp/middleware/boundary.py` + wired into `_run_scan`**
-- `ToolPoisoningDetector`: scans `tools/list` manifest for prompt injection hidden in tool name, description, and `inputSchema` properties. **Called automatically by the scanner** on the manifest fetched during discovery — findings surface as `ProbeResult(threat_id="T04", passed=False)` in scan output and SARIF.
+- `ToolPoisoningDetector`: scans `tools/list` manifest for prompt injection in any string of the tool entry (name, description, the whole input/output schema, annotations) and invisible Tag / bidi-override characters. The manifest is read across every `tools/list` page; content that cannot be inspected is reported as a finding. **Called automatically by the scanner** on the manifest fetched during discovery — findings surface as `ProbeResult(threat_id="T04", passed=False)` in scan output and SARIF.
 - `ResponseBoundaryGuard`: scans tool call response bodies for indirect prompt injection — deploy server-side for full response-path coverage
 - 18 RE2-compatible injection patterns
 
@@ -81,7 +81,7 @@ Requires `--adversarial --i-own-this-target`. Blocked against RFC1918 and loopba
 
 ## Test Suite
 
-**2179 tests passing** across:
+**2222 tests passing** across:
 
 | Module | What |
 |--------|------|

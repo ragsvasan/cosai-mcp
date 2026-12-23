@@ -289,7 +289,9 @@ def _probe_subprocess_entry(
 
         await transport.connect()
         try:
-            session = MCPSession(transport, effective_config, target_url=target_url)
+            session = MCPSession(
+                transport, effective_config, target_url=target_url, follow_pages=False,
+            )
             try:
                 await session.start()
             except SessionIncompleteError as exc:

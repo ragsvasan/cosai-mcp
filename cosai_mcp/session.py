@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import enum
+import json
 import warnings
 from dataclasses import dataclass
 from typing import Any
@@ -37,6 +38,12 @@ SUPPORTED_VERSIONS: frozenset[str] = LEGACY_VERSIONS
 
 # JSON-RPC error code for unhandled methods
 _METHOD_NOT_FOUND = -32601
+
+
+_MAX_MANIFEST_PAGES = 100
+_MAX_MANIFEST_TOOLS = 2000
+_MAX_CURSOR_LEN = 4096
+_MAX_MANIFEST_BYTES = 20 * 1024 * 1024
 
 
 class SessionStatus(enum.Enum):
@@ -76,7 +83,20 @@ class MCPSession:
     (reported ``scan-incomplete``, never ``clean``).
     """
 
-    def __init__(self, transport: Transport, config: ScanConfig, target_url: str = "") -> None:
+    def __init__(
+        self,
+        transport: Transport,
+        config: ScanConfig,
+        target_url: str = "",
+        *,
+        follow_pages: bool = True,
+        legacy_protocol_version: str = "2025-03-26",
+    ) -> None:
+        #: False for per-probe sessions: they need the handshake, not the whole
+        #: manifest on every probe (pages are read on demand by send_raw).
+        self._follow_pages = follow_pages
+        self._unread_first_page: dict[str, Any] | None = None
+        self._legacy_protocol_version = legacy_protocol_version
         self._transport = transport
         self._config = config
         self._target_url = target_url
@@ -84,6 +104,8 @@ class MCPSession:
         self._protocol_version: str = ""
         self._server_info: dict[str, Any] = {}
         self._tool_manifest: list[dict[str, Any]] = []
+        #: Set when pagination stopped before the manifest was exhausted.
+        self.manifest_truncated: str | None = None
         self._transport_type: str = type(transport).__name__
         self._era: ProtocolEra = ProtocolEra.LEGACY
         # True when server/discover was rejected with HTTP 401/403.  In the
@@ -234,7 +256,7 @@ class MCPSession:
             raise SessionIncompleteError(
                 f"tools/list returned non-complete resultType {result_type!r}"
             )
-        self._tool_manifest = tools_result.get("tools", [])
+        self._tool_manifest = await self._load_manifest(tools_result, modern=True)
         self._status = SessionStatus.READY
 
         return SessionInfo(
@@ -253,7 +275,7 @@ class MCPSession:
             init_response = await self._transport.send(
                 "initialize",
                 {
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": self._legacy_protocol_version,
                     "clientInfo": CLIENT_INFO,
                     "capabilities": CLIENT_CAPABILITIES,
                 },
@@ -341,7 +363,7 @@ class MCPSession:
                 f"Server returned error on tools/list: {tools_response['error']}"
             )
         tools_result = tools_response.get("result", {})
-        self._tool_manifest = tools_result.get("tools", [])
+        self._tool_manifest = await self._load_manifest(tools_result, modern=False)
 
         # Step 5: session is now READY
         self._status = SessionStatus.READY
@@ -352,6 +374,94 @@ class MCPSession:
             tool_manifest=self._tool_manifest,
             transport_type=self._transport_type,
         )
+
+    async def _load_manifest(
+        self, first_page: dict[str, Any], *, modern: bool,
+    ) -> list[dict[str, Any]]:
+        if not self._follow_pages and first_page.get("nextCursor") is not None:
+            self._unread_first_page = first_page
+            entries = first_page.get("tools", [])
+            return entries if isinstance(entries, list) else []
+        return await self._collect_manifest(first_page, modern=modern)
+
+    async def expand_tools_list(self, response: dict[str, Any]) -> dict[str, Any]:
+        """Return a live ``tools/list`` *response* with every later page merged in.
+
+        Raises ``SessionIncompleteError`` if the pages cannot all be read, so a
+        drift comparison never silently compares partial manifests.
+        """
+        result = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(result, dict) or result.get("nextCursor") is None:
+            return response
+        previous = self.manifest_truncated
+        tools = await self._collect_manifest(
+            result, modern=self._era is ProtocolEra.MODERN,
+        )
+        truncated, self.manifest_truncated = self.manifest_truncated, previous
+        if truncated:
+            raise SessionIncompleteError(f"tools/list was cut off: {truncated}")
+        merged = {k: v for k, v in result.items() if k != "nextCursor"}
+        merged["tools"] = tools
+        return {**response, "result": merged}
+
+    async def _collect_manifest(
+        self, first_page: dict[str, Any], *, modern: bool,
+    ) -> list[dict[str, Any]]:
+        """Follow ``nextCursor`` so no tool can hide behind pagination.
+
+        A failing later page, or a server that never stops paginating, keeps the
+        tools already read and records why in ``manifest_truncated``: callers
+        scan what there is AND report the rest as uninspected.
+        """
+        self.manifest_truncated = None
+        tools: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        page = first_page
+        total_bytes = 0
+        for _ in range(_MAX_MANIFEST_PAGES):
+            entries = page.get("tools", [])
+            if not isinstance(entries, list):
+                if not tools and page is first_page:
+                    raise SessionIncompleteError("tools/list 'tools' is not an array")
+                self.manifest_truncated = "a later page had a non-array 'tools'"
+                return tools
+            tools.extend(entries)
+            try:
+                total_bytes += len(json.dumps(entries))
+            except (ValueError, RecursionError):
+                self.manifest_truncated = "a tools/list page is too deeply nested"
+                return tools[:_MAX_MANIFEST_TOOLS]
+            if total_bytes > _MAX_MANIFEST_BYTES:
+                self.manifest_truncated = f"more than {_MAX_MANIFEST_BYTES} manifest bytes"
+                return tools[:_MAX_MANIFEST_TOOLS]
+            if len(tools) > _MAX_MANIFEST_TOOLS:
+                self.manifest_truncated = f"more than {_MAX_MANIFEST_TOOLS} tools"
+                return tools[:_MAX_MANIFEST_TOOLS]
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                return tools
+            if not isinstance(cursor, str) or len(cursor) > _MAX_CURSOR_LEN or cursor in seen:
+                self.manifest_truncated = "invalid or repeating pagination cursor"
+                return tools
+            seen.add(cursor)
+            params: dict[str, Any] = {"cursor": cursor}
+            if modern:
+                params = with_request_meta(params, self._request_meta)
+            try:
+                response = await self._transport.send("tools/list", params)
+            except Exception as exc:  # noqa: BLE001
+                self.manifest_truncated = f"a later page failed ({type(exc).__name__})"
+                return tools
+            result = response.get("result") if isinstance(response, dict) else None
+            if not isinstance(result, dict) or "error" in response:
+                self.manifest_truncated = "the server returned an error on a later page"
+                return tools
+            if modern and result.get("resultType", "complete") != "complete":
+                self.manifest_truncated = "a later page had a non-complete resultType"
+                return tools
+            page = result
+        self.manifest_truncated = f"more than {_MAX_MANIFEST_PAGES} tools/list pages"
+        return tools
 
     async def tools_call(
         self,
@@ -415,6 +525,14 @@ class MCPSession:
                 self._transport.set_protocol_version(MODERN_PROTOCOL_VERSION)
         if self._era is ProtocolEra.MODERN:
             headers: dict[str, str] = {}
+            if method == "tools/call" and self._unread_first_page is not None and not any(
+                isinstance(t, dict) and t.get("name") == payload.get("name")
+                for t in self._tool_manifest
+            ):
+                # The called tool is on a later page: its x-mcp-header
+                # annotations are needed to mirror the arguments.
+                first_page, self._unread_first_page = self._unread_first_page, None
+                self._tool_manifest = await self._collect_manifest(first_page, modern=True)
             if method == "tools/call":
                 headers = self._param_headers(payload)
             if override_headers:

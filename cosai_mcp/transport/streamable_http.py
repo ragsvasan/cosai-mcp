@@ -5,13 +5,14 @@ import asyncio
 import json
 import secrets
 import socket
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
 from cosai_mcp.config import ScanConfig
-from cosai_mcp.exceptions import DNSRebindingError
+from cosai_mcp.exceptions import DNSRebindingError, ResponseTooLargeError
 from cosai_mcp.protocol import META_PROTOCOL_VERSION, request_metadata_headers
 from cosai_mcp.transport.base import (
     Transport,
@@ -19,6 +20,44 @@ from cosai_mcp.transport.base import (
     check_redirect,
     resolve_and_pin,
 )
+
+# ---------------------------------------------------------------------------
+# Response size cap — the target is hostile input to the scanner
+# ---------------------------------------------------------------------------
+
+_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+
+
+class _CappedStream(httpx.AsyncByteStream):
+    def __init__(self, inner: httpx.AsyncByteStream) -> None:
+        self._inner = inner
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        total = 0
+        async for chunk in self._inner:
+            total += len(chunk)
+            if total > _MAX_RESPONSE_BYTES:
+                raise ResponseTooLargeError(
+                    f"response exceeded {_MAX_RESPONSE_BYTES} bytes"
+                )
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _cap_response(response: httpx.Response) -> httpx.Response:
+    """Bound the body, and refuse encodings whose expansion we cannot bound."""
+    if not isinstance(response, httpx.Response):
+        return response
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in ("", "identity"):
+        # No server text in the message: callers substring-match error strings.
+        raise ResponseTooLargeError("refusing content-encoded response")
+    if isinstance(response.stream, httpx.AsyncByteStream):
+        response.stream = _CappedStream(response.stream)
+    return response
+
 
 # ---------------------------------------------------------------------------
 # IP-pinning HTTPX transport
@@ -106,6 +145,7 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
             stream=request.stream,
             extensions={**request.extensions, "sni_hostname": host.encode()},
         )
+        pinned_request.headers["accept-encoding"] = "identity"
         response = await self._inner.handle_async_request(pinned_request)
 
         # A same-origin, trailing-slash-only redirect is resolved here, once,
@@ -132,10 +172,11 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
                         stream=request.stream,
                         extensions={**request.extensions, "sni_hostname": host.encode()},
                     )
+                    retry_request.headers["accept-encoding"] = "identity"
                     response = await self._inner.handle_async_request(retry_request)
 
         check_redirect(response.status_code)
-        return response
+        return _cap_response(response)
 
     async def aclose(self) -> None:
         await self._inner.aclose()
